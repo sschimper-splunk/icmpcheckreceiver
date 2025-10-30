@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync"
 	"time"
 
 	probing "github.com/prometheus-community/pro-bing"
@@ -19,6 +20,8 @@ const (
 	ATTR_PEER_NAME       = "net.peer.name"
 	DEFAULT_PING_COUNT   = 3
 	DEFAULT_PING_TIMEOUT = 5 * time.Second
+
+	MAX_CONCURRENT_PINGS = 250
 )
 
 type packet struct {
@@ -27,9 +30,11 @@ type packet struct {
 }
 
 type pingResult struct {
+	Target         Target
 	Packets        []*packet
 	Stats          *probing.Statistics
 	StatsTimestamp time.Time
+	Err            error
 }
 
 type icpmscraper struct {
@@ -81,29 +86,61 @@ func (s *icpmscraper) Scrape(ctx context.Context) (pmetric.Metrics, error) {
 	lossRatioMetric.SetName("ping.loss.ratio")
 	lossRatioMetricDataPoints := lossRatioMetric.SetEmptyGauge().DataPoints()
 
+	// ---- CONCURRENCY SECTION ----
+
+	resultsCh := make(chan *pingResult, len(s.targets))
+	sem := make(chan struct{}, MAX_CONCURRENT_PINGS)
+	var wg sync.WaitGroup
+
+loop:
 	for _, target := range s.targets {
-		pingRes, err := ping(target)
-		if err != nil {
-			var dnsErr *net.DNSError
+		select {
+		case <-ctx.Done():
+			s.logger.Warn("scrape cancelled", zap.Error(ctx.Err()))
+			break loop
+		default:
+		}
 
-			if errors.As(err, &dnsErr) {
-				s.logger.Log(zap.WarnLevel, "skipping target", zap.Error(dnsErr))
+		wg.Add(1)
+		sem <- struct{}{} // acquire slot
 
-				continue
-			} else {
-				return pmetric.NewMetrics(), fmt.Errorf("failed to execute pinger for target %q: %w", target.Target, err)
+		go func(t Target) {
+			defer wg.Done()
+			defer func() { <-sem }() // release slot
+
+			res, err := ping(t)
+			if err != nil {
+				res = &pingResult{Target: t, Err: err}
 			}
+			resultsCh <- res
+		}(target)
+	}
+
+	wg.Wait()
+	close(resultsCh)
+
+	// ---- AGGREGATE RESULTS ----
+	for res := range resultsCh {
+		if res.Err != nil {
+			var dnsErr *net.DNSError
+			if errors.As(res.Err, &dnsErr) {
+				s.logger.Warn("skipping target", zap.Error(dnsErr))
+				continue
+			}
+			// Log but don't abort the entire scrape
+			s.logger.Error("ping failed", zap.String("target", res.Target.Target), zap.Error(res.Err))
+			continue
 		}
 
-		for _, pkt := range pingRes.Packets {
-			appendPacketDataPoint(rttMetricDataPoints, float64(pkt.Rtt.Nanoseconds())/1e6, pkt, pingRes.Stats)
+		for _, pkt := range res.Packets {
+			appendPacketDataPoint(rttMetricDataPoints, float64(pkt.Rtt.Nanoseconds())/1e6, pkt, res.Stats)
 		}
 
-		appendStatsDataPoint(lossRatioMetricDataPoints, pingRes.Stats.PacketLoss/100., pingRes)
-		appendStatsDataPoint(minRttMetricDataPoints, float64(pingRes.Stats.MinRtt)/1e6, pingRes)
-		appendStatsDataPoint(maxRttMetricDataPoints, float64(pingRes.Stats.MaxRtt)/1e6, pingRes)
-		appendStatsDataPoint(avgRttMetricDataPoints, float64(pingRes.Stats.AvgRtt)/1e6, pingRes)
-		appendStatsDataPoint(stddevRttMetricDataPoints, float64(pingRes.Stats.StdDevRtt)/1e6, pingRes)
+		appendStatsDataPoint(lossRatioMetricDataPoints, res.Stats.PacketLoss/100., res)
+		appendStatsDataPoint(minRttMetricDataPoints, float64(res.Stats.MinRtt)/1e6, res)
+		appendStatsDataPoint(maxRttMetricDataPoints, float64(res.Stats.MaxRtt)/1e6, res)
+		appendStatsDataPoint(avgRttMetricDataPoints, float64(res.Stats.AvgRtt)/1e6, res)
+		appendStatsDataPoint(stddevRttMetricDataPoints, float64(res.Stats.StdDevRtt)/1e6, res)
 	}
 
 	return metrics, nil
@@ -155,9 +192,8 @@ func ping(target Target) (*pingResult, error) {
 		pinger.Timeout = DEFAULT_PING_TIMEOUT
 	}
 
-	err = pinger.Run()
-	if err != nil {
-		return &pingResult{}, fmt.Errorf("failed to run pinger: %w", err)
+	if err := pinger.Run(); err != nil {
+		return nil, fmt.Errorf("failed to run pinger: %w", err)
 	}
 
 	res.Stats = pinger.Statistics()
