@@ -20,8 +20,6 @@ const (
 	ATTR_PEER_NAME       = "net.peer.name"
 	DEFAULT_PING_COUNT   = 3
 	DEFAULT_PING_TIMEOUT = 5 * time.Second
-
-	MAX_CONCURRENT_PINGS = 250
 )
 
 type packet struct {
@@ -38,14 +36,20 @@ type pingResult struct {
 }
 
 type icpmscraper struct {
-	logger  *zap.Logger
-	targets []Target
+	logger             *zap.Logger
+	targets            []Target
+	maxConcurrentPings int
 }
 
-func newScraper(logger *zap.Logger, targets []Target) (*icpmscraper, error) {
+func newScraper(logger *zap.Logger, targets []Target, maxConcurrentPings int) (*icpmscraper, error) {
+	if maxConcurrentPings <= 0 {
+		logger.Warn("Invalid max_concurrent_pings value, using default", zap.Int("configured", maxConcurrentPings), zap.Int("default", DEFAULT_MAX_CONCURRENT_PINGS))
+		maxConcurrentPings = DEFAULT_MAX_CONCURRENT_PINGS
+	}
 	return &icpmscraper{
-		logger:  logger,
-		targets: targets,
+		logger:             logger,
+		targets:            targets,
+		maxConcurrentPings: maxConcurrentPings,
 	}, nil
 }
 
@@ -86,10 +90,8 @@ func (s *icpmscraper) Scrape(ctx context.Context) (pmetric.Metrics, error) {
 	lossRatioMetric.SetName("ping.loss.ratio")
 	lossRatioMetricDataPoints := lossRatioMetric.SetEmptyGauge().DataPoints()
 
-	// ---- CONCURRENCY SECTION ----
-
 	resultsCh := make(chan *pingResult, len(s.targets))
-	sem := make(chan struct{}, MAX_CONCURRENT_PINGS)
+	sem := make(chan struct{}, s.maxConcurrentPings)
 	var wg sync.WaitGroup
 
 loop:
@@ -119,7 +121,6 @@ loop:
 	wg.Wait()
 	close(resultsCh)
 
-	// ---- AGGREGATE RESULTS ----
 	for res := range resultsCh {
 		if res.Err != nil {
 			var dnsErr *net.DNSError
@@ -127,7 +128,6 @@ loop:
 				s.logger.Warn("skipping target", zap.Error(dnsErr))
 				continue
 			}
-			// Log but don't abort the entire scrape
 			s.logger.Error("ping failed", zap.String("target", res.Target.Target), zap.Error(res.Err))
 			continue
 		}

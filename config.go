@@ -6,9 +6,14 @@ import (
 	"go.opentelemetry.io/collector/scraper/scraperhelper"
 )
 
+const (
+	DEFAULT_MAX_CONCURRENT_PINGS = 250
+)
+
 type Config struct {
 	scraperhelper.ControllerConfig `mapstructure:",squash"`
 	Targets                        []Target `mapstructure:"targets"`
+	MaxConcurrentPings             int      `mapstructure:"max_concurrent_pings"`
 }
 
 type Target struct {

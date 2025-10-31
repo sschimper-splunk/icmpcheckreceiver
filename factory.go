@@ -24,8 +24,9 @@ func createDefaultConfig() component.Config {
 	cfg := scraperhelper.NewDefaultControllerConfig()
 
 	return &Config{
-		ControllerConfig: cfg,
-		Targets:          []Target{},
+		ControllerConfig:   cfg,
+		Targets:            []Target{},
+		MaxConcurrentPings: DEFAULT_MAX_CONCURRENT_PINGS,
 	}
 }
 
@@ -42,7 +43,7 @@ func createMetricsReceiver(
 
 	opts := []scraperhelper.ControllerOption{}
 
-	icmpScraper, err := newScraper(set.Logger, receiverCfg.Targets)
+	icmpScraper, err := newScraper(set.Logger, receiverCfg.Targets, receiverCfg.MaxConcurrentPings)
 	if err != nil {
 		return nil, err
 	}
