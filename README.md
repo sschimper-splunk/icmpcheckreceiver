@@ -21,6 +21,7 @@ Example Grafana visualization:
 The receiver supports the following settings:
 
 - `collection_interval`: The interval (duration, e.g. 1m) at which the scraper will run. See [scrapehelper](https://github.com/open-telemetry/opentelemetry-collector/blob/main/receiver/scraperhelper/config.go) for all options.
+- `max_concurrent_pings`: An integer number acting as a limit for concurrent pings.
 - `targets`: A list of targets to ping.
 
   target:
@@ -33,6 +34,7 @@ Example configuration:
 receivers:
   icmpcheck:
     collection_interval: 10s
+    max_concurrent_pings: 200
     targets:
       - target: www.amazon.de
         ping_count: 4
